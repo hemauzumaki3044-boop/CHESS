@@ -1,0 +1,8 @@
+{
+  "name": "Remix Stockfish Bullet Assistant",
+  "description": "An ultra-fast, mobile-optimized PWA chess engine providing instant move analysis with a responsive, dark-themed UI for Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
