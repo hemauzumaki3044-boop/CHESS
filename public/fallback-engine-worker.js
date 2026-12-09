@@ -412,10 +412,10 @@
     var bestScore = 0;
     var baseMaxDepth = movetime >= 1200 ? 6 : movetime >= 400 ? 5 : 4;
     var maxDepth = baseMaxDepth;
-    if (optLimitStrength) {
+    if (optLimitStrength && optUciElo < 2400) {
       if (optUciElo <= 1550) maxDepth = Math.min(baseMaxDepth, 2);
       else if (optUciElo <= 2100) maxDepth = Math.min(baseMaxDepth, 3);
-      else if (optUciElo <= 2700) maxDepth = Math.min(baseMaxDepth, 4);
+      else maxDepth = Math.min(baseMaxDepth, 4);
     }
 
     var pvCount = Math.max(1, Math.min(optMultiPv, moves.length));
@@ -479,6 +479,7 @@
       self.postMessage('id name Local Fast Chess Engine');
       self.postMessage('option name Threads type spin default 2 min 1 max 4');
       self.postMessage('option name Hash type spin default 32 min 1 max 128');
+      self.postMessage('option name Skill Level type spin default 20 min 0 max 20');
       self.postMessage('option name UCI_LimitStrength type check default false');
       self.postMessage('option name UCI_Elo type spin default 2000 min 1350 max 3500');
       self.postMessage('option name MultiPV type spin default 1 min 1 max 5');

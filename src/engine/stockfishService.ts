@@ -9,10 +9,14 @@ export const SPEED_MODES: Record<SpeedMode, { label: string; movetime: number; s
 export const ELO_MIN = 1350;
 export const ELO_MAX = 3500;
 export const ELO_DEFAULT = 2000;
+export const ELO_MULTIPV_THRESHOLD = 2400;
+export const MAX_ALT_MOVE_CP_DROP = 50;
+
 export const ELO_PRESETS = [
   { elo: 1500, label: '1500' },
   { elo: 2000, label: '2000' },
   { elo: 2500, label: '2500' },
+  { elo: 2700, label: '2700' },
   { elo: 3500, label: 'Max' },
 ] as const;
 
@@ -57,13 +61,13 @@ const ENGINE_TIERS: EngineTier[] = [
     id: 'stockfish-16',
     label: 'Stockfish 16 WASM',
     workerUrl: `/stockfish-worker.js?script=${encodeURIComponent(SF16_JS)}#${encodeURIComponent(SF16_WASM)},worker`,
-    timeoutMs: 6000,
+    timeoutMs: 12000,
   },
   {
     id: 'stockfish-10',
     label: 'Stockfish JS',
     workerUrl: `/stockfish-worker.js?script=${encodeURIComponent(SF10_JS)}`,
-    timeoutMs: 5000,
+    timeoutMs: 8000,
   },
   {
     id: 'local-fallback',
@@ -75,6 +79,7 @@ const ENGINE_TIERS: EngineTier[] = [
 
 export interface StockfishCallbacks {
   onReady?: (source: EngineSource, label: string) => void;
+  onStrengthConfirmed?: (confirmedElo: number, source: EngineSource, label: string) => void;
   onAnalysis?: (analysis: EngineAnalysis) => void;
 }
 
@@ -87,14 +92,16 @@ export class StockfishService {
   private destroyed = false;
 
   private targetElo = ELO_DEFAULT;
-  private uciEloMin = ELO_MIN;
+  private inFlightElo: number | null = null;
+  private confirmedElo: number | null = null;
+  private uciEloMin = 1320;
   private uciEloMax = ELO_MAX;
   private pendingEloUpdate = false;
   private pendingSearch: { fen: string; movetime: number } | null = null;
   private currentFen = '';
   private currentTurn: 'w' | 'b' = 'w';
   private isSearching = false;
-  private awaitingReadyBarrier = false;
+  private pendingReadyCount = 0;
 
   // Latest partial info & MultiPV candidates for the current search
   private latestDepth = 0;
@@ -109,17 +116,34 @@ export class StockfishService {
     this.bootTier(0);
   }
 
-  private sendStrengthOptions(worker: Worker) {
-    if (this.targetElo >= ELO_MAX) {
-      worker.postMessage('setoption name UCI_LimitStrength value false');
-      worker.postMessage('setoption name MultiPV value 1');
-    } else {
-      const clampedUciElo = Math.max(this.uciEloMin, Math.min(this.uciEloMax, this.targetElo));
-      worker.postMessage('setoption name UCI_LimitStrength value true');
-      worker.postMessage(`setoption name UCI_Elo value ${clampedUciElo}`);
-      worker.postMessage('setoption name MultiPV value 3');
+  /**
+   * Sends strict UCI strength synchronization sequence:
+   * 1. stop (when engine is already initialized)
+   * 2. setoption name UCI_LimitStrength value true|false
+   * 3. setoption name UCI_Elo value <SELECTED_ELO>
+   * 4. setoption name Skill Level value 20
+   * 5. setoption name MultiPV value 1 (>= 2400 Elo) or 3 (< 2400 Elo)
+   * 6. isready -> waits for readyok before any go movetime or confirmation callback
+   */
+  private sendStrengthSyncSequence(worker: Worker, sendStop: boolean) {
+    const elo = this.targetElo;
+    const isMax = elo >= ELO_MAX;
+    const clampedUciElo = Math.max(this.uciEloMin, Math.min(this.uciEloMax, elo));
+    const multiPv = elo >= ELO_MULTIPV_THRESHOLD ? 1 : 3;
+
+    if (sendStop) {
+      worker.postMessage('stop');
     }
+    worker.postMessage(`setoption name UCI_LimitStrength value ${isMax ? 'false' : 'true'}`);
+    worker.postMessage(`setoption name UCI_Elo value ${clampedUciElo}`);
+    worker.postMessage('setoption name Skill Level value 20');
+    worker.postMessage(`setoption name MultiPV value ${multiPv}`);
+    worker.postMessage('isready');
+
+    this.inFlightElo = elo;
     this.pendingEloUpdate = false;
+    this.isSearching = false;
+    this.pendingReadyCount += 1;
   }
 
   private bootTier(tierIndex: number) {
@@ -134,6 +158,8 @@ export class StockfishService {
     let supportedHash = false;
     this.uciEloMin = 1320;
     this.uciEloMax = ELO_MAX;
+    this.inFlightElo = null;
+    this.confirmedElo = null;
 
     const failAndFallback = () => {
       if (settled || this.destroyed) return;
@@ -159,7 +185,7 @@ export class StockfishService {
         } else if (tierIndex + 1 < ENGINE_TIERS.length) {
           this.isReady = false;
           this.isSearching = false;
-          this.awaitingReadyBarrier = false;
+          this.pendingReadyCount = 0;
           this.bootTier(tierIndex + 1);
         }
       };
@@ -197,16 +223,27 @@ export class StockfishService {
               if (supportedHash || tier.id !== 'local-fallback') {
                 worker.postMessage('setoption name Hash value 32');
               }
-              // Apply Elo & MultiPV strength configuration
-              this.sendStrengthOptions(worker);
-              worker.postMessage('isready');
+              // Strictly synchronize Elo, Skill Level 20, MultiPV, and isready handshake
+              this.sendStrengthSyncSequence(worker, false);
             } else if (trimmed === 'readyok' && uciAcknowledged) {
               settled = true;
               clearTimeout(timer);
               this.isReady = true;
+              this.pendingReadyCount = 0;
               this.activeSource = tier.id;
               this.activeLabel = tier.label;
               this.callbacks.onReady?.(tier.id, tier.label);
+
+              if (this.pendingEloUpdate) {
+                this.sendStrengthSyncSequence(worker, true);
+                return;
+              }
+
+              if (this.inFlightElo !== null) {
+                this.confirmedElo = this.inFlightElo;
+                this.inFlightElo = null;
+                this.callbacks.onStrengthConfirmed?.(this.confirmedElo, tier.id, tier.label);
+              }
 
               if (this.pendingSearch) {
                 const { fen, movetime } = this.pendingSearch;
@@ -234,10 +271,9 @@ export class StockfishService {
     pv: string[];
   } {
     const pv1 = this.pvCandidates.get(1);
-    const pv2 = this.pvCandidates.get(2);
 
-    // At Max (3500) Elo or if MultiPV 2 is unavailable, always return pure top engine move
-    if (this.targetElo >= ELO_MAX || !pv1 || !pv2 || pv1.move === pv2.move) {
+    // Zero blunders at 2400+ Elo: MultiPV is 1 and Stockfish ALWAYS plays its true strongest calculated move
+    if (this.targetElo >= ELO_MULTIPV_THRESHOLD || !pv1) {
       return {
         move: fallbackBestMove,
         scoreCp: pv1?.scoreCp ?? this.latestCp,
@@ -247,11 +283,12 @@ export class StockfishService {
       };
     }
 
-    // Never miss a forced checkmate for the side to move
     const sideSign = this.currentTurn === 'w' ? 1 : -1;
+
+    // Never miss a forced checkmate for the side to move
     if (pv1.scoreMate !== null && pv1.scoreMate * sideSign > 0) {
       return {
-        move: pv1.move,
+        move: pv1.move || fallbackBestMove,
         scoreCp: pv1.scoreCp,
         scoreMate: pv1.scoreMate,
         depth: pv1.depth,
@@ -259,10 +296,10 @@ export class StockfishService {
       };
     }
 
-    // Avoid picking PV2 if PV2 walks into forced mate
-    if (pv2.scoreMate !== null && pv2.scoreMate * sideSign < 0) {
+    // Require a valid centipawn eval on PV1 before even considering an alternative candidate
+    if (pv1.scoreCp === null) {
       return {
-        move: pv1.move,
+        move: pv1.move || fallbackBestMove,
         scoreCp: pv1.scoreCp,
         scoreMate: pv1.scoreMate,
         depth: pv1.depth,
@@ -270,31 +307,42 @@ export class StockfishService {
       };
     }
 
-    // Compute Elo-calibrated centipawn gap tolerance & probability for selecting Top-2 naturally
-    const cp1 = (pv1.scoreCp ?? 0) * sideSign;
-    const cp2 = (pv2.scoreCp ?? 0) * sideSign;
-    const cpDrop = Math.max(0, cp1 - cp2);
+    const cp1 = pv1.scoreCp * sideSign;
 
-    let maxToleranceCp = 25;
-    let pv2Chance = 0.08;
-    if (this.targetElo <= 1600) {
-      maxToleranceCp = 135;
-      pv2Chance = 0.42;
-    } else if (this.targetElo <= 2100) {
-      maxToleranceCp = 80;
-      pv2Chance = 0.28;
-    } else if (this.targetElo <= 2700) {
-      maxToleranceCp = 45;
-      pv2Chance = 0.16;
+    // Collect safe MultiPV 2 / 3 alternatives that NEVER drop more than 50 centipawns and never allow mate
+    const safeAlternatives: PvCandidate[] = [];
+    for (const idx of [2, 3]) {
+      const cand = this.pvCandidates.get(idx);
+      if (!cand || !cand.move || cand.move === pv1.move) continue;
+      if (cand.scoreMate !== null && cand.scoreMate * sideSign < 0) continue;
+      if (cand.scoreCp === null) continue;
+      const candCp = cand.scoreCp * sideSign;
+      const cpDrop = cp1 - candCp;
+      if (cpDrop <= MAX_ALT_MOVE_CP_DROP) {
+        safeAlternatives.push(cand);
+      }
     }
 
-    if (cpDrop <= maxToleranceCp && Math.random() < pv2Chance) {
+    if (safeAlternatives.length === 0) {
       return {
-        move: pv2.move,
-        scoreCp: pv2.scoreCp,
-        scoreMate: pv2.scoreMate,
-        depth: pv2.depth,
-        pv: pv2.pv,
+        move: pv1.move || fallbackBestMove,
+        scoreCp: pv1.scoreCp,
+        scoreMate: pv1.scoreMate,
+        depth: pv1.depth,
+        pv: pv1.pv,
+      };
+    }
+
+    // Gentle human-like variety strictly under 2400 Elo within the 50cp safety cap
+    const altChance = this.targetElo <= 1650 ? 0.32 : this.targetElo <= 2050 ? 0.22 : 0.12;
+    if (Math.random() < altChance) {
+      const picked = safeAlternatives[0];
+      return {
+        move: picked.move,
+        scoreCp: picked.scoreCp,
+        scoreMate: picked.scoreMate,
+        depth: picked.depth,
+        pv: picked.pv,
       };
     }
 
@@ -308,13 +356,30 @@ export class StockfishService {
   }
 
   private handleEngineLine(line: string) {
-    if (this.awaitingReadyBarrier) {
+    if (this.pendingReadyCount > 0) {
       if (line === 'readyok') {
-        this.awaitingReadyBarrier = false;
-        this.isSearching = false;
-        if (this.pendingEloUpdate && this.worker) {
-          this.sendStrengthOptions(this.worker);
+        this.pendingReadyCount = Math.max(0, this.pendingReadyCount - 1);
+        if (this.pendingReadyCount > 0) {
+          return;
         }
+        this.isSearching = false;
+
+        // If another Elo change arrived while waiting for readyok, run a fresh strict sync before searching
+        if (this.pendingEloUpdate && this.worker) {
+          this.sendStrengthSyncSequence(this.worker, true);
+          return;
+        }
+
+        if (this.inFlightElo !== null) {
+          this.confirmedElo = this.inFlightElo;
+          this.inFlightElo = null;
+          this.callbacks.onStrengthConfirmed?.(
+            this.confirmedElo,
+            this.activeSource,
+            this.activeLabel
+          );
+        }
+
         if (this.pendingSearch) {
           const { fen, movetime } = this.pendingSearch;
           this.pendingSearch = null;
@@ -427,7 +492,7 @@ export class StockfishService {
       from: uciMove.slice(0, 2),
       to: uciMove.slice(2, 4),
       promotion: uciMove.length > 4 ? uciMove[4] : null,
-      depth: Math.max(1, depth),
+      depth: Math.max(0, depth),
       scoreCp,
       scoreMate,
       pv: pv.length > 0 ? pv : [uciMove],
@@ -438,7 +503,9 @@ export class StockfishService {
   private startSearchImmediate(fen: string, movetime: number) {
     if (!this.worker || !this.isReady) return;
     if (this.pendingEloUpdate) {
-      this.sendStrengthOptions(this.worker);
+      this.pendingSearch = { fen, movetime };
+      this.sendStrengthSyncSequence(this.worker, true);
+      return;
     }
     this.currentFen = fen;
     this.currentTurn = fen.split(' ')[1] === 'b' ? 'b' : 'w';
@@ -452,18 +519,16 @@ export class StockfishService {
 
   public setElo(elo: number) {
     const clamped = Math.max(ELO_MIN, Math.min(ELO_MAX, Math.round(elo)));
-    if (clamped === this.targetElo && !this.pendingEloUpdate) return;
+    if (clamped === this.targetElo && !this.pendingEloUpdate && this.confirmedElo === clamped) {
+      return;
+    }
     this.targetElo = clamped;
     this.pendingEloUpdate = true;
 
     if (!this.worker || !this.isReady) return;
 
-    if (this.isSearching && !this.awaitingReadyBarrier) {
-      this.awaitingReadyBarrier = true;
-      this.worker.postMessage('stop');
-      this.worker.postMessage('isready');
-    } else if (!this.awaitingReadyBarrier) {
-      this.sendStrengthOptions(this.worker);
+    if (this.pendingReadyCount === 0) {
+      this.sendStrengthSyncSequence(this.worker, true);
     }
   }
 
@@ -475,14 +540,20 @@ export class StockfishService {
       return;
     }
 
-    if (this.awaitingReadyBarrier) {
+    if (this.pendingReadyCount > 0) {
       this.pendingSearch = { fen, movetime };
+      return;
+    }
+
+    if (this.pendingEloUpdate) {
+      this.pendingSearch = { fen, movetime };
+      this.sendStrengthSyncSequence(this.worker, true);
       return;
     }
 
     if (this.isSearching) {
       this.pendingSearch = { fen, movetime };
-      this.awaitingReadyBarrier = true;
+      this.pendingReadyCount += 1;
       this.worker.postMessage('stop');
       this.worker.postMessage('isready');
       return;
@@ -493,8 +564,8 @@ export class StockfishService {
 
   public stop() {
     this.pendingSearch = null;
-    if (this.worker && this.isSearching && !this.awaitingReadyBarrier) {
-      this.awaitingReadyBarrier = true;
+    if (this.worker && this.isSearching && this.pendingReadyCount === 0) {
+      this.pendingReadyCount += 1;
       this.worker.postMessage('stop');
       this.worker.postMessage('isready');
     }
@@ -502,14 +573,17 @@ export class StockfishService {
   }
 
   public newGame() {
-    this.stop();
+    this.pendingSearch = null;
     this.latestDepth = 0;
     this.latestCp = 0;
     this.latestMate = null;
     this.latestPv = [];
     this.pvCandidates.clear();
+    this.isSearching = false;
     if (this.worker && this.isReady) {
+      this.worker.postMessage('stop');
       this.worker.postMessage('ucinewgame');
+      this.sendStrengthSyncSequence(this.worker, false);
     }
   }
 

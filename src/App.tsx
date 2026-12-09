@@ -88,6 +88,10 @@ export default function App() {
   const [orientation, setOrientation] = useState<Color>('w');
   const [speedMode, setSpeedMode] = useState<SpeedMode>('bullet');
   const [elo, setElo] = useState<number>(ELO_DEFAULT);
+  const eloRef = useRef<number>(ELO_DEFAULT);
+  const [confirmedElo, setConfirmedElo] = useState<number | null>(null);
+  const confirmedEloRef = useRef<number | null>(null);
+  const [confirmedDepth, setConfirmedDepth] = useState<number | null>(null);
   const [autoPlay, setAutoPlay] = useState<boolean>(false);
   const [autoPlayPaused, setAutoPlayPaused] = useState<boolean>(false);
   const [undoNotice, setUndoNotice] = useState<string | null>(null);
@@ -145,10 +149,26 @@ export default function App() {
           setEngineReady(true);
           setEngineLabel(label);
         },
+        onStrengthConfirmed: (nextConfirmedElo: number, _source: EngineSource, label: string) => {
+          const changed = confirmedEloRef.current !== nextConfirmedElo;
+          confirmedEloRef.current = nextConfirmedElo;
+          setConfirmedElo(nextConfirmedElo);
+          setEngineLabel(label);
+          if (changed) {
+            setConfirmedDepth(null);
+          }
+        },
         onAnalysis: (result: EngineAnalysis) => {
           // Ignore stale results if FEN already changed
           if (result.fen !== chessRef.current.fen()) return;
           setAnalysis(result);
+          if (
+            result.depth > 0 &&
+            confirmedEloRef.current !== null &&
+            confirmedEloRef.current === eloRef.current
+          ) {
+            setConfirmedDepth(result.depth);
+          }
           if (result.scoreCp !== null || result.scoreMate !== null) {
             setEvalSnapshot({ cp: result.scoreCp, mate: result.scoreMate });
           }
@@ -269,9 +289,13 @@ export default function App() {
   }, [fen]);
   const isGameOver = gameStatus !== null;
 
-  // Apply Stockfish Elo UCI options dynamically whenever changed
+  // Apply Stockfish Elo UCI options dynamically with strict stop -> setoption -> isready handshake
   const handleChangeElo = useCallback((nextElo: number) => {
+    if (nextElo === eloRef.current) return;
+    eloRef.current = nextElo;
     setElo(nextElo);
+    setConfirmedDepth(null);
+    setAnalysis(null);
     engineRef.current?.setElo(nextElo);
   }, []);
 
@@ -412,14 +436,14 @@ export default function App() {
     setForceAnalyzeFen(null);
     chessRef.current.reset();
     engineRef.current?.newGame();
-    engineRef.current?.setElo(elo);
     setFen(chessRef.current.fen());
     setHistory([]);
     setAnalysis(null);
+    setConfirmedDepth(null);
     setUndoNotice(null);
     setEvalSnapshot({ cp: 20, mate: null });
     playMoveSound('notify', muted);
-  }, [clearAutoPlayTimer, clearAutoPlayPause, elo, muted]);
+  }, [clearAutoPlayTimer, clearAutoPlayPause, muted]);
 
   const handleFlip = useCallback(() => {
     setOrientation((prev) => (prev === 'w' ? 'b' : 'w'));
@@ -539,10 +563,10 @@ export default function App() {
     clearAutoPlayTimer();
     clearAutoPlayPause();
     engineRef.current?.newGame();
-    engineRef.current?.setElo(elo);
 
     setHistory([]);
     setAnalysis(null);
+    setConfirmedDepth(null);
     setUndoNotice(null);
     setEditError(null);
     setEditBoard(null);
@@ -550,7 +574,7 @@ export default function App() {
     setForceAnalyzeFen(result.fen);
     setFen(result.fen);
     playMoveSound('notify', muted);
-  }, [editBoard, editTurn, clearAutoPlayTimer, clearAutoPlayPause, elo, muted]);
+  }, [editBoard, editTurn, clearAutoPlayTimer, clearAutoPlayPause, muted]);
 
   const handleApplyBestMove = useCallback(() => {
     if (editMode || !analysis?.from || !analysis?.to || !shouldAnalyze || isGameOver) return;
@@ -669,7 +693,14 @@ export default function App() {
       </header>
 
       {/* Engine Power (Elo) Control Bar right below the top mode bar */}
-      <EloPowerBar elo={elo} disabled={editMode} onChangeElo={handleChangeElo} />
+      <EloPowerBar
+        elo={elo}
+        confirmedElo={confirmedElo}
+        confirmedDepth={confirmedDepth}
+        isAnalyzing={isAnalyzing}
+        disabled={editMode}
+        onChangeElo={handleChangeElo}
+      />
 
       {/* Main Content Area: Zero-Scroll Mobile Stack / Desktop 2-Column Cockpit */}
       <main className="flex-1 min-h-0 w-full max-w-6xl mx-auto flex flex-col lg:grid lg:grid-cols-[minmax(0,1fr)_356px] lg:gap-6 px-2.5 sm:px-5 lg:py-3.5 overflow-hidden">
